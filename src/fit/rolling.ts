@@ -16,6 +16,9 @@ const PROP_CLASS: Record<number, { mwd: string; ab: string }> = {
   500_000: { mwd: "5MN Microwarpdrive II", ab: "1MN Afterburner II" },
 };
 
+/** Mass a prop module of the hull's own size adds, by the hull's rig size (1 small .. 4 capital). */
+const NATIVE_PROP_MASS: Record<number, number> = { 1: 500_000, 2: 5_000_000, 3: 50_000_000, 4: 500_000_000 };
+
 const ROLLER_NAME = /\broll(er|ers|ing)?\b|hole control/i;
 
 interface Prop { name: string; kind: "MWD" | "AB"; mass: number }
@@ -52,8 +55,21 @@ export function rollingAnalysis(sde: Sde, fit: Fit) {
   const advice: string[] = [];
   const top = unique[0]?.mass;
   const cls = top ? PROP_CLASS[top] : undefined;
+  // A one-size-up afterburner (100MN on a cruiser) is the usual way to roll with a small hull. Its same-size MWD
+  // doesn't fit that hull, so the way back to the hole is an MWD of the hull's own size.
+  const native = NATIVE_PROP_MASS[sde.attr(fit.ship_type_id, ATTR.rigSize) ?? 0];
+  const oversizedAb = !!native && top! > native && !unique.some((p) => p.kind === "MWD" && p.mass === top);
+  const travelMwd = (p: Prop) => oversizedAb && p.kind === "MWD" && p.mass === native;
   if (!unique.length) {
     advice.push("No prop module: fit the biggest microwarpdrive the hull can power. It adds the most mass and is the fastest way back to the hole.");
+  } else if (oversizedAb) {
+    if (!unique.some(travelMwd)) {
+      advice.push(
+        `No microwarpdrive for the trip back: a ${PROP_CLASS[native]?.mwd ?? "microwarpdrive of the hull's size"} adds only ` +
+          `+${massText(native * factor)}, so it barely changes the hot or cold mass and is the fastest way back to the hole. ` +
+          "A microwarpdrive the size of the big afterburner won't fit this hull.",
+      );
+    }
   } else {
     if (!unique.some((p) => p.kind === "MWD" && p.mass === top)) {
       advice.push(
@@ -67,7 +83,9 @@ export function rollingAnalysis(sde: Sde, fit: Fit) {
           `A ${cls?.ab ?? "afterburner of the same size"} adds the same +${massText(top!)} and still runs while scrammed, so you can still jump hot and crush the hole.`,
       );
     }
-    for (const p of unique.filter((x) => x.mass < top!)) {
+  }
+  if (unique.length) {
+    for (const p of unique.filter((x) => x.mass < top! && !travelMwd(x))) {
       advice.push(
         `${p.name} adds only +${massText(p.mass * factor)} (${round((p.mass / top!) * 100, 1)}% of the big prop module): ` +
           "probably not worth the slot on a roller; tank or cap usually does more.",
