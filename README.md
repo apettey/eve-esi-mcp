@@ -111,6 +111,7 @@ A fit counts as a roller when its name or description mentions rolling, it has a
 - Fit the biggest microwarpdrive. It adds the most mass and is the fastest way back to the hole.
 - Back it up with an afterburner of the same size. A warp scrambler shuts the MWD off, but the afterburner still runs and adds the same mass, so you can still jump hot and crush the hole.
 - A smaller prop module (e.g. a 500MN MWD on a capital) adds about a tenth of the mass and is flagged as probably not worth the slot.
+- A one-size-up afterburner (e.g. a 100MN AB on a cruiser for medium holes) is treated as the big prop module. The advice never asks for a same-size MWD the hull can't fit. Instead it asks for an MWD of the hull's own size (a 50MN on a cruiser) for the trip back, and it doesn't flag that MWD as low value.
 
 The masses come from static data, so check them in game or in Pyfa before relying on exact numbers.
 
