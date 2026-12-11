@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { log } from "./util.js";
 
 const pkg = JSON.parse(
   readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8"),
@@ -33,20 +34,46 @@ function env(name: string): string | undefined {
   return v && v.trim() ? v.trim() : undefined;
 }
 
+const SSO_FILE_KEYS = { clientId: "EVE_CLIENT_ID", clientSecret: "EVE_CLIENT_SECRET", callbackUrl: "EVE_CALLBACK_URL" } as const;
+const ssoFileSeen = new WeakMap<Config, string>();
+
+/**
+ * Applies `<home>/sso.json` ({clientId, clientSecret, callbackUrl}) for any value its EVE_* variable doesn't set.
+ * Called on each login check, so the file can be added or edited without restarting; it is re-applied only when its
+ * text changes. A file that isn't a JSON object of strings is ignored as a whole (and logged), never half-applied.
+ */
 export function reloadSsoConfig(cfg: Config): void {
   const ssoPath = join(cfg.home, "sso.json");
   if (!existsSync(ssoPath)) return;
+  let text: string;
   try {
-    const ssoFile = JSON.parse(readFileSync(ssoPath, "utf8")) as {
-      clientId?: string;
-      clientSecret?: string;
-      callbackUrl?: string;
-    };
-    if (!env("EVE_CLIENT_ID") && ssoFile.clientId) cfg.clientId = ssoFile.clientId.trim();
-    if (!env("EVE_CLIENT_SECRET") && ssoFile.clientSecret) cfg.clientSecret = ssoFile.clientSecret.trim();
-    if (!env("EVE_CALLBACK_URL") && ssoFile.callbackUrl) cfg.callbackUrl = ssoFile.callbackUrl.trim();
-  } catch {
-    // ignore invalid sso.json
+    text = readFileSync(ssoPath, "utf8");
+  } catch (err) {
+    log(`Can't read ${ssoPath}: ${(err as Error).message}`);
+    return;
+  }
+  if (ssoFileSeen.get(cfg) === text) return;
+  ssoFileSeen.set(cfg, text);
+  let file: unknown;
+  try {
+    file = JSON.parse(text);
+  } catch (err) {
+    log(`Ignoring ${ssoPath}: not valid JSON (${(err as Error).message})`);
+    return;
+  }
+  if (!file || typeof file !== "object" || Array.isArray(file)) {
+    log(`Ignoring ${ssoPath}: expected a JSON object`);
+    return;
+  }
+  const values = file as Record<string, unknown>;
+  const bad = Object.keys(SSO_FILE_KEYS).filter((k) => values[k] !== undefined && typeof values[k] !== "string");
+  if (bad.length) {
+    log(`Ignoring ${ssoPath}: ${bad.join(", ")} must be text`);
+    return;
+  }
+  for (const [key, envName] of Object.entries(SSO_FILE_KEYS) as [keyof typeof SSO_FILE_KEYS, string][]) {
+    const v = (values[key] as string | undefined)?.trim();
+    if (v && !env(envName)) cfg[key] = v;
   }
 }
 

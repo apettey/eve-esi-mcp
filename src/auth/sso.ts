@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { spawn } from "node:child_process";
+import { join } from "node:path";
 import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
 import { SSO_METADATA_URL, reloadSsoConfig, type Config } from "../config.js";
 import { UserError, log } from "../util.js";
@@ -50,17 +51,17 @@ export class Sso {
   constructor(private cfg: Config, private store: CharacterStore) {}
 
   get configured(): boolean {
-    if (!this.cfg.clientId) reloadSsoConfig(this.cfg);
+    reloadSsoConfig(this.cfg);
     return !!this.cfg.clientId;
   }
 
   private requireClient(): string {
-    if (!this.cfg.clientId) reloadSsoConfig(this.cfg);
+    reloadSsoConfig(this.cfg);
     if (!this.cfg.clientId) {
       throw new UserError(
         "EVE_CLIENT_ID is not set. Register an application at https://developers.eveonline.com/applications " +
           `with callback URL ${this.cfg.callbackUrl}, then set EVE_CLIENT_ID (and optionally EVE_CLIENT_SECRET) in the MCP server environment ` +
-          `or save {"clientId": "...", "callbackUrl": "..."} to ${this.cfg.home}/sso.json.`,
+          `or save {"clientId": "...", "callbackUrl": "..."} to ${join(this.cfg.home, "sso.json")}.`,
       );
     }
     return this.cfg.clientId;
@@ -178,36 +179,31 @@ export class Sso {
   }
 
   /**
-   * Completes a pending login from a callback URL or authorization code.
+   * Completes a pending login from the SSO redirect URL (or its query string).
    *
-   * The state in the URL must match a pending login. Only with `allowStateless` (a code the user pasted into
-   * character_login) may a missing state fall back to the single pending login; the localhost listener never does,
-   * so a web page can't feed it a code. A login is consumed by a successful exchange, or by a failed one whose state
-   * matched (the code was CCP's answer to this login); a stateless paste that fails leaves it pending for a retry.
+   * The URL's state must match a pending login, so neither a web page hitting the localhost listener nor a code
+   * slipped into character_login can complete a login it didn't start. With `keepOnFailure` (a URL the user pasted)
+   * a failed exchange leaves the login pending for another try; otherwise it ends the login and the waiting call.
    */
-  async completeLogin(callbackUrlOrCode: string, opts: { allowStateless?: boolean } = {}): Promise<StoredCharacter> {
-    const raw = callbackUrlOrCode.trim();
-    let code = raw;
+  async completeLogin(callbackUrl: string, opts: { keepOnFailure?: boolean } = {}): Promise<StoredCharacter> {
+    const raw = callbackUrl.trim();
+    let code = "";
     let state = "";
-    if (raw.includes("://") || raw.startsWith("/") || raw.includes("code=")) {
-      try {
-        const parsed = new URL(raw.startsWith("http") ? raw : `http://localhost/${raw.replace(/^\//, "")}`);
-        code = parsed.searchParams.get("code") ?? "";
-        state = parsed.searchParams.get("state") ?? "";
-      } catch {
-        // treat as raw code
-      }
+    try {
+      const parsed = new URL(/^https?:\/\//i.test(raw) ? raw : `http://localhost/?${raw.replace(/^[^?]*\?/, "")}`);
+      code = parsed.searchParams.get("code") ?? "";
+      state = parsed.searchParams.get("state") ?? "";
+    } catch {
+      // not a URL; reported below
     }
-    const p = state
-      ? this.pending.get(state)
-      : opts.allowStateless && this.pending.size === 1
-        ? [...this.pending.values()][0]
-        : undefined;
-    if (!p || !code) {
-      throw new UserError("Unknown or expired login request. Start the login again from your AI assistant.");
+    if (!code || !state) {
+      throw new UserError(
+        "Paste the full redirect URL from the browser's address bar (it contains both code= and state=), not just the code.",
+      );
     }
+    const p = this.pending.get(state);
+    if (!p) throw new UserError("Unknown or expired login request. Start the login again from your AI assistant.");
     if (p.completing) throw new UserError("This login is already being completed. Call characters_list to check.");
-    const stateMatched = !!state;
     p.completing = true;
     try {
       const tokens = await this.tokenRequest({ grant_type: "authorization_code", code, code_verifier: p.verifier });
@@ -217,7 +213,7 @@ export class Sso {
       p.resolve(character);
       return character;
     } catch (err) {
-      if (stateMatched) {
+      if (!opts.keepOnFailure) {
         this.pending.delete(p.state);
         p.reject(err as Error);
       }

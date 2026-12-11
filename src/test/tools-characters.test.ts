@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Sso } from "../auth/sso.js";
+import { reloadSsoConfig } from "../config.js";
 import { callTool, character, connect, testCtx, withSde } from "./harness.js";
 
 const ALICE = character(90000001, "Alice Alt");
@@ -152,7 +153,24 @@ withSde("characters_list shows each character's groups", async () => {
   assert.equal(r.json.characters.find((c: any) => c.name === "Bob Main").groups, undefined);
 });
 
-test("character_login completes a pending login via callback_url and hot-reloads sso.json", async () => {
+const SSO_ENV = ["EVE_CLIENT_ID", "EVE_CLIENT_SECRET", "EVE_CALLBACK_URL"];
+
+/** Runs a test with the EVE_* SSO variables set as given (unset otherwise), restoring them afterwards. */
+async function withSsoEnv(vars: Record<string, string>, fn: () => Promise<void> | void) {
+  const saved = Object.fromEntries(SSO_ENV.map((k) => [k, process.env[k]]));
+  for (const k of SSO_ENV) delete process.env[k];
+  Object.assign(process.env, vars);
+  try {
+    await fn();
+  } finally {
+    for (const k of SSO_ENV) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+}
+
+test("character_login completes a pending login via callback_url and hot-reloads sso.json", () => withSsoEnv({}, async () => {
   const ctx = testCtx();
   ctx.cfg.callbackUrl = "http://127.0.0.1:0/callback";
   const sso = new Sso(ctx.cfg, ctx.store);
@@ -195,7 +213,45 @@ test("character_login completes a pending login via callback_url and hot-reloads
   assert.equal(done.json.character, "Alice Alt");
   assert.ok(verifier.length >= 32);
   assert.equal(ctx.store.get(ALICE.id)?.name, "Alice Alt");
-});
+}));
+
+test("sso.json: environment variables win over the file", () =>
+  withSsoEnv({ EVE_CLIENT_ID: "env-id", EVE_CALLBACK_URL: "http://localhost:9999/cb" }, () => {
+    const ctx = testCtx();
+    ctx.cfg.clientId = "env-id";
+    ctx.cfg.callbackUrl = "http://localhost:9999/cb";
+    writeFileSync(
+      join(ctx.cfg.home, "sso.json"),
+      JSON.stringify({ clientId: "file-id", clientSecret: "file-secret", callbackUrl: "http://localhost:1/x" }),
+    );
+    reloadSsoConfig(ctx.cfg);
+    assert.equal(ctx.cfg.clientId, "env-id");
+    assert.equal(ctx.cfg.callbackUrl, "http://localhost:9999/cb");
+    assert.equal(ctx.cfg.clientSecret, "file-secret", "a value the environment doesn't set still comes from the file");
+  }));
+
+test("sso.json: edits after the first load are picked up without a restart", () =>
+  withSsoEnv({}, () => {
+    const ctx = testCtx();
+    const sso = new Sso(ctx.cfg, ctx.store);
+    const file = join(ctx.cfg.home, "sso.json");
+    writeFileSync(file, JSON.stringify({ clientId: "typo-id" }));
+    assert.equal(sso.configured, true);
+    writeFileSync(file, JSON.stringify({ clientId: "fixed-id", clientSecret: "added-secret" }));
+    assert.equal(sso.configured, true);
+    assert.equal(ctx.cfg.clientId, "fixed-id");
+    assert.equal(ctx.cfg.clientSecret, "added-secret");
+  }));
+
+test("sso.json: a file with a wrongly typed field is ignored as a whole", () =>
+  withSsoEnv({}, () => {
+    const ctx = testCtx();
+    const sso = new Sso(ctx.cfg, ctx.store);
+    writeFileSync(join(ctx.cfg.home, "sso.json"), JSON.stringify({ clientId: "abc", clientSecret: 123 }));
+    assert.equal(sso.configured, false);
+    assert.equal(ctx.cfg.clientId, undefined);
+    assert.equal(ctx.cfg.clientSecret, undefined);
+  }));
 
 /** An Sso with SSO metadata and the token exchange faked; `codes` lists the codes CCP would accept. */
 function fakeSso(codes: string[]) {
@@ -243,14 +299,32 @@ test("character_login callback_url: a wrong pasted code does not cancel the pend
   const { ctx, sso, exchanged } = fakeSso(["good-code"]);
   const pending = await callTool(ctx, "character_login", { wait_seconds: 0 });
   assert.equal(pending.json.status, "pending", pending.text);
+  const state = encodeURIComponent(new URL(pending.json.login_url).searchParams.get("state")!);
 
-  const bad = await callTool(ctx, "character_login", { callback_url: "bad-code" });
+  const bad = await callTool(ctx, "character_login", { callback_url: `http://localhost:8642/callback?code=bad-code&state=${state}` });
   assert.equal(bad.isError, true);
   assert.equal((sso as any).pending.size, 1, "login still pending after a failed exchange");
 
-  const done = await callTool(ctx, "character_login", { callback_url: "good-code" });
+  const done = await callTool(ctx, "character_login", { callback_url: `http://localhost:8642/callback?code=good-code&state=${state}` });
   assert.equal(done.isError, false, done.text);
   assert.equal(done.json.status, "authorized");
   assert.deepEqual(exchanged, ["bad-code", "good-code"]);
   assert.equal((sso as any).pending.size, 0);
+});
+
+test("character_login callback_url: a code without the login's state is refused and asks for the full URL", async () => {
+  const { ctx, sso, exchanged } = fakeSso(["good-code"]);
+  const pending = await callTool(ctx, "character_login", { wait_seconds: 0 });
+  assert.equal(pending.json.status, "pending", pending.text);
+
+  for (const callback_url of ["good-code", "http://localhost:8642/callback?code=good-code", "code=good-code&state=wrong"]) {
+    const r = await callTool(ctx, "character_login", { callback_url });
+    assert.equal(r.isError, true, callback_url);
+    assert.match(r.text, /full redirect URL|Unknown or expired/, callback_url);
+  }
+  const bare = await callTool(ctx, "character_login", { callback_url: "good-code" });
+  assert.match(bare.text, /full redirect URL/);
+  assert.deepEqual(exchanged, [], "no code was sent to CCP");
+  assert.equal((sso as any).pending.size, 1);
+  (sso as any).server?.close(); // the login is still pending, so the listener is still open
 });

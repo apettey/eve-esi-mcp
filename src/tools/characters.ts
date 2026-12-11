@@ -71,7 +71,10 @@ export function registerCharacterTools(server: McpServer, ctx: Ctx) {
         callback_url: z
           .string()
           .optional()
-          .describe("Redirect URL (or authorization code) pasted from the user's browser when authenticating on a remote device that cannot reach localhost."),
+          .describe(
+            "Completes a pending login: the full redirect URL (with code= and state=) from the user's browser address bar, " +
+              "when the browser is on another device and couldn't reach localhost. scopes and wait_seconds are ignored with it.",
+          ),
       },
       annotations: { openWorldHint: true },
     },
@@ -85,7 +88,7 @@ export function registerCharacterTools(server: McpServer, ctx: Ctx) {
           active: ctx.store.activeId === c.id,
           hint: ctx.store.activeId === c.id ? undefined : "Use character_select to make this character active.",
         });
-      if (callback_url) return authorized(await ctx.sso.completeLogin(callback_url, { allowStateless: true }));
+      if (callback_url) return authorized(await ctx.sso.completeLogin(callback_url, { keepOnFailure: true }));
       const list = Array.isArray(scopes) ? scopes : SCOPE_PRESETS[scopes ?? ""] ?? ctx.cfg.defaultScopes ?? SCOPE_PRESETS.standard;
       const login = await ctx.sso.startLogin(list);
       const opened = ctx.sso.openBrowser(login.url);
