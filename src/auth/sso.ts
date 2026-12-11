@@ -28,6 +28,8 @@ interface PendingLogin {
   promise: Promise<StoredCharacter>;
   resolve: (c: StoredCharacter) => void;
   reject: (e: Error) => void;
+  /** Set while a code is being exchanged, so two callbacks can't race for one login. */
+  completing?: boolean;
 }
 
 const LOGIN_TTL_MS = 10 * 60 * 1000;
@@ -175,39 +177,53 @@ export class Sso {
     }
   }
 
-  /** Completes a pending login from a callback URL or authorization code. */
-  async completeLogin(callbackUrlOrCode: string, stateParam?: string): Promise<StoredCharacter> {
+  /**
+   * Completes a pending login from a callback URL or authorization code.
+   *
+   * The state in the URL must match a pending login. Only with `allowStateless` (a code the user pasted into
+   * character_login) may a missing state fall back to the single pending login; the localhost listener never does,
+   * so a web page can't feed it a code. A login is consumed by a successful exchange, or by a failed one whose state
+   * matched (the code was CCP's answer to this login); a stateless paste that fails leaves it pending for a retry.
+   */
+  async completeLogin(callbackUrlOrCode: string, opts: { allowStateless?: boolean } = {}): Promise<StoredCharacter> {
     const raw = callbackUrlOrCode.trim();
     let code = raw;
-    let state = stateParam?.trim() ?? "";
+    let state = "";
     if (raw.includes("://") || raw.startsWith("/") || raw.includes("code=")) {
       try {
         const parsed = new URL(raw.startsWith("http") ? raw : `http://localhost/${raw.replace(/^\//, "")}`);
         code = parsed.searchParams.get("code") ?? "";
-        state = parsed.searchParams.get("state") ?? state;
+        state = parsed.searchParams.get("state") ?? "";
       } catch {
         // treat as raw code
       }
     }
     const p = state
       ? this.pending.get(state)
-      : this.pending.size === 1
+      : opts.allowStateless && this.pending.size === 1
         ? [...this.pending.values()][0]
         : undefined;
     if (!p || !code) {
       throw new UserError("Unknown or expired login request. Start the login again from your AI assistant.");
     }
-    this.pending.delete(p.state);
+    if (p.completing) throw new UserError("This login is already being completed. Call characters_list to check.");
+    const stateMatched = !!state;
+    p.completing = true;
     try {
       const tokens = await this.tokenRequest({ grant_type: "authorization_code", code, code_verifier: p.verifier });
       const character = await this.characterFromTokens(tokens);
       this.store.upsert(character);
+      this.pending.delete(p.state);
       p.resolve(character);
       return character;
     } catch (err) {
-      p.reject(err as Error);
+      if (stateMatched) {
+        this.pending.delete(p.state);
+        p.reject(err as Error);
+      }
       throw err;
     } finally {
+      p.completing = false;
       this.maybeCloseServer();
     }
   }

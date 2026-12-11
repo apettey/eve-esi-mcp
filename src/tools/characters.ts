@@ -85,7 +85,7 @@ export function registerCharacterTools(server: McpServer, ctx: Ctx) {
           active: ctx.store.activeId === c.id,
           hint: ctx.store.activeId === c.id ? undefined : "Use character_select to make this character active.",
         });
-      if (callback_url) return authorized(await ctx.sso.completeLogin(callback_url));
+      if (callback_url) return authorized(await ctx.sso.completeLogin(callback_url, { allowStateless: true }));
       const list = Array.isArray(scopes) ? scopes : SCOPE_PRESETS[scopes ?? ""] ?? ctx.cfg.defaultScopes ?? SCOPE_PRESETS.standard;
       const login = await ctx.sso.startLogin(list);
       const opened = ctx.sso.openBrowser(login.url);

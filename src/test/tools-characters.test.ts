@@ -196,3 +196,61 @@ test("character_login completes a pending login via callback_url and hot-reloads
   assert.ok(verifier.length >= 32);
   assert.equal(ctx.store.get(ALICE.id)?.name, "Alice Alt");
 });
+
+/** An Sso with SSO metadata and the token exchange faked; `codes` lists the codes CCP would accept. */
+function fakeSso(codes: string[]) {
+  const ctx = testCtx();
+  ctx.cfg.clientId = "test-client-id";
+  ctx.cfg.callbackUrl = "http://127.0.0.1:0/callback";
+  const sso = new Sso(ctx.cfg, ctx.store);
+  (ctx as any).sso = sso;
+  (sso as any).meta = async () => ({
+    authorization_endpoint: "https://login.eveonline.com/v2/oauth/authorize",
+    token_endpoint: "https://login.eveonline.com/v2/oauth/token",
+    jwks_uri: "https://login.eveonline.com/oauth/jwks",
+    revocation_endpoint: "https://login.eveonline.com/v2/oauth/revoke",
+  });
+  const exchanged: string[] = [];
+  (sso as any).tokenRequest = async (params: Record<string, string>) => {
+    exchanged.push(params.code);
+    if (!codes.includes(params.code)) throw new Error("invalid_grant");
+    return { access_token: "fake-jwt", expires_in: 1200, refresh_token: "refresh-xyz" };
+  };
+  (sso as any).characterFromTokens = async () => ALICE;
+  const listenerUrl = (query: string) =>
+    `http://127.0.0.1:${((sso as any).server.address() as { port: number }).port}/callback?${query}`;
+  return { ctx, sso, exchanged, listenerUrl };
+}
+
+test("the localhost callback rejects a request without the login's state and keeps the login pending", async () => {
+  const { ctx, exchanged, listenerUrl } = fakeSso(["good-code"]);
+  const pending = await callTool(ctx, "character_login", { wait_seconds: 0 });
+  assert.equal(pending.json.status, "pending", pending.text);
+  const state = new URL(pending.json.login_url).searchParams.get("state")!;
+
+  const forged = await fetch(listenerUrl("code=attacker-code"));
+  assert.equal(forged.status, 400);
+  const wrongState = await fetch(listenerUrl("code=attacker-code&state=not-the-state"));
+  assert.equal(wrongState.status, 400);
+  assert.deepEqual(exchanged, [], "no code was sent to CCP");
+
+  const real = await fetch(listenerUrl(`code=good-code&state=${encodeURIComponent(state)}`));
+  assert.equal(real.status, 200);
+  assert.equal(ctx.store.get(ALICE.id)?.name, "Alice Alt");
+});
+
+test("character_login callback_url: a wrong pasted code does not cancel the pending login", async () => {
+  const { ctx, sso, exchanged } = fakeSso(["good-code"]);
+  const pending = await callTool(ctx, "character_login", { wait_seconds: 0 });
+  assert.equal(pending.json.status, "pending", pending.text);
+
+  const bad = await callTool(ctx, "character_login", { callback_url: "bad-code" });
+  assert.equal(bad.isError, true);
+  assert.equal((sso as any).pending.size, 1, "login still pending after a failed exchange");
+
+  const done = await callTool(ctx, "character_login", { callback_url: "good-code" });
+  assert.equal(done.isError, false, done.text);
+  assert.equal(done.json.status, "authorized");
+  assert.deepEqual(exchanged, ["bad-code", "good-code"]);
+  assert.equal((sso as any).pending.size, 0);
+});
