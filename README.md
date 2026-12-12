@@ -172,6 +172,8 @@ node dist/index.js login full       # include corporation scopes
 node dist/index.js characters       # list stored characters
 ```
 
+If your browser runs on another machine than the server (SSH, a container, WSL or another device), EVE's redirect to `localhost` fails after you approve. Copy the whole URL from the browser's address bar (it contains `code=` and `state=`) and give it to your assistant, which passes it to `character_login` as `callback_url` to finish the login.
+
 ## Configuration
 
 | Variable | Default | Purpose |
@@ -188,8 +190,17 @@ node dist/index.js characters       # list stored characters
 | `EVE_FIT_ARGS` | — | Arguments for `EVE_FIT_COMMAND`, separated by spaces or given as a JSON array |
 | `EVE_FIT_CWD` | — | Working directory for `EVE_FIT_COMMAND` |
 
+Instead of the `EVE_CLIENT_ID`, `EVE_CLIENT_SECRET` and `EVE_CALLBACK_URL` variables you can save the same values in `sso.json` in the data directory:
+
+```json
+{ "clientId": "your_client_id", "clientSecret": "optional", "callbackUrl": "http://localhost:8642/callback" }
+```
+
+Environment variables win over the file. The server re-reads the file when it checks for a login, so adding, editing or deleting it, or removing a value from it, doesn't need a restart. A file that isn't valid JSON, or has a value that isn't text, is ignored (the last good values stay) and the reason is logged. Changing `callbackUrl` while a login is waiting is refused until that login finishes or expires.
+
 ## Data and security
 
+- `sso.json`, if you use it, holds your client secret as plain text. Keep it readable only by you.
 - Refresh tokens are stored in `characters.json` in the data directory, with owner-only file permissions where the OS supports them. Anyone who can read that file can access the characters' data within the granted scopes. Use `character_logout` to revoke a token.
 - `fitting_save`, `fitting_delete`, `mail_send`, `ui_action`, `route_plan` with `set_destination`, and non-GET `esi_request` calls change things in your account or game client. The tool descriptions tell the model to confirm with you first.
 - Wormhole class, system effects with their modifiers, and wormhole type attributes (destination, mass, lifetime) come from the SDE. The SDE doesn't list statics, so these come from [WormholeSystems](https://github.com/WormholeSystems/WormholeSystems) (`data/static/wormhole_systems.json`, MIT licence, © 2026 WormholeSystems), vendored in [`src/sde/wormhole-statics.ts`](src/sde/wormhole-statics.ts). Run `node scripts/update-wormhole-statics.mjs` to refresh it.

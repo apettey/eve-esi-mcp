@@ -1,8 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { spawn } from "node:child_process";
+import { join } from "node:path";
 import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
-import { SSO_METADATA_URL, type Config } from "../config.js";
+import { SSO_METADATA_URL, reloadSsoConfig, type Config } from "../config.js";
 import { UserError, log } from "../util.js";
 import type { CharacterStore, StoredCharacter } from "./store.js";
 
@@ -28,6 +29,8 @@ interface PendingLogin {
   promise: Promise<StoredCharacter>;
   resolve: (c: StoredCharacter) => void;
   reject: (e: Error) => void;
+  /** Set while a code is being exchanged, so two callbacks can't race for one login. */
+  completing?: boolean;
 }
 
 const LOGIN_TTL_MS = 10 * 60 * 1000;
@@ -43,19 +46,25 @@ export class Sso {
   private jwks?: ReturnType<typeof createRemoteJWKSet>;
   private pending = new Map<string, PendingLogin>();
   private server?: Server;
+  /** The callback URL the open listener is bound to. */
+  private serverUrl?: string;
+  private loginTtlMs = LOGIN_TTL_MS;
   private refreshing = new Map<number, Promise<string>>();
 
   constructor(private cfg: Config, private store: CharacterStore) {}
 
   get configured(): boolean {
+    reloadSsoConfig(this.cfg);
     return !!this.cfg.clientId;
   }
 
   private requireClient(): string {
+    reloadSsoConfig(this.cfg);
     if (!this.cfg.clientId) {
       throw new UserError(
         "EVE_CLIENT_ID is not set. Register an application at https://developers.eveonline.com/applications " +
-          `with callback URL ${this.cfg.callbackUrl}, then set EVE_CLIENT_ID (and optionally EVE_CLIENT_SECRET) in the MCP server environment.`,
+          `with callback URL ${this.cfg.callbackUrl}, then set EVE_CLIENT_ID (and optionally EVE_CLIENT_SECRET) in the MCP server environment ` +
+          `or save {"clientId": "...", "callbackUrl": "..."} to ${join(this.cfg.home, "sso.json")}.`,
       );
     }
     return this.cfg.clientId;
@@ -147,12 +156,15 @@ export class Sso {
     promise.catch(() => {}); // callers may not await; avoid unhandled rejections
     const p: PendingLogin = { state, verifier, scopes, url: url.toString(), createdAt: Date.now(), promise, resolve, reject };
     this.pending.set(state, p);
-    setTimeout(() => {
+    const expire = () => {
+      // A code exchange in flight decides the outcome; check again shortly.
+      if (p.completing) return void setTimeout(expire, 1000).unref();
       if (this.pending.delete(state)) {
         reject(new Error("Login timed out"));
         this.maybeCloseServer();
       }
-    }, LOGIN_TTL_MS).unref();
+    };
+    setTimeout(expire, this.loginTtlMs).unref();
     return p;
   }
 
@@ -172,8 +184,75 @@ export class Sso {
     }
   }
 
+  /**
+   * Completes a pending login from the SSO redirect URL (or its query string).
+   *
+   * The URL's state must match a pending login, so neither a web page hitting the localhost listener nor a code
+   * slipped into character_login can complete a login it didn't start. With `pasted` (a URL the user gave
+   * character_login) a failed exchange leaves the login pending for another try; from the listener it ends the login
+   * and the waiting call. A redirect with `error=` (the user declined on EVE's page) ends its login either way.
+   */
+  async completeLogin(callbackUrl: string, opts: { pasted?: boolean } = {}): Promise<StoredCharacter> {
+    // Tolerate a URL pasted with surrounding quotes, backticks or angle brackets.
+    const raw = callbackUrl.trim().replace(/^["'`<]+|["'`>]+$/g, "");
+    let code = "";
+    let state = "";
+    let error = "";
+    try {
+      const parsed = new URL(/^https?:\/\//i.test(raw) ? raw : `http://localhost/?${raw.replace(/^[^?]*\?/, "")}`);
+      code = parsed.searchParams.get("code") ?? "";
+      state = parsed.searchParams.get("state") ?? "";
+      error = parsed.searchParams.get("error") ?? "";
+    } catch {
+      // not a URL; reported below
+    }
+    const expired = "Unknown or expired login request. Start the login again from your AI assistant.";
+    const declined = error && state ? this.pending.get(state) : undefined;
+    if (declined && !declined.completing) {
+      this.pending.delete(state);
+      const err = new UserError(`The EVE login was declined in the browser (${error}). Start it again to authorize a character.`);
+      declined.reject(err);
+      this.maybeCloseServer();
+      throw err;
+    }
+    if (!code || !state) {
+      throw new UserError(
+        opts.pasted
+          ? "Paste the full redirect URL from the browser's address bar (it contains both code= and state=), not just the code."
+          : expired,
+      );
+    }
+    const p = this.pending.get(state);
+    if (!p) throw new UserError(expired);
+    if (p.completing) throw new UserError("This login is already being completed. Call characters_list to check.");
+    p.completing = true;
+    try {
+      const tokens = await this.tokenRequest({ grant_type: "authorization_code", code, code_verifier: p.verifier });
+      const character = await this.characterFromTokens(tokens);
+      this.store.upsert(character);
+      this.pending.delete(p.state);
+      p.resolve(character);
+      return character;
+    } catch (err) {
+      if (!opts.pasted) {
+        this.pending.delete(p.state);
+        p.reject(err as Error);
+      }
+      throw err;
+    } finally {
+      p.completing = false;
+      this.maybeCloseServer();
+    }
+  }
+
   private async ensureServer() {
-    if (this.server) return;
+    if (this.server) {
+      if (this.serverUrl === this.cfg.callbackUrl) return;
+      throw new UserError(
+        `The callback URL changed to ${this.cfg.callbackUrl} while a login is still waiting on ${this.serverUrl}. ` +
+          "Finish that login, wait for it to expire (10 minutes), or restart the MCP server.",
+      );
+    }
     const cb = new URL(this.cfg.callbackUrl);
     if (!["localhost", "127.0.0.1", "[::1]"].includes(cb.hostname)) {
       throw new UserError(`EVE_CALLBACK_URL must point at localhost for the built-in listener (got ${cb.hostname}).`);
@@ -184,27 +263,14 @@ export class Sso {
         res.writeHead(404).end("Not found");
         return;
       }
-      const state = url.searchParams.get("state") ?? "";
-      const code = url.searchParams.get("code");
-      const p = this.pending.get(state);
-      if (!p || !code) {
-        res.writeHead(400, { "Content-Type": "text/html" }).end(page("Login failed", "Unknown or expired login request. Start the login again from your AI assistant."));
-        return;
-      }
-      this.pending.delete(state);
       try {
-        const tokens = await this.tokenRequest({ grant_type: "authorization_code", code, code_verifier: p.verifier });
-        const character = await this.characterFromTokens(tokens);
-        this.store.upsert(character);
+        const character = await this.completeLogin(url.toString());
         res.writeHead(200, { "Content-Type": "text/html" }).end(
           page("Character authorized", `<b>${escapeHtml(character.name)}</b> is now available to your AI assistant. You can close this tab.`),
         );
-        p.resolve(character);
       } catch (err) {
-        res.writeHead(500, { "Content-Type": "text/html" }).end(page("Login failed", escapeHtml((err as Error).message)));
-        p.reject(err as Error);
-      } finally {
-        this.maybeCloseServer();
+        const status = err instanceof UserError ? 400 : 500;
+        res.writeHead(status, { "Content-Type": "text/html" }).end(page("Login failed", escapeHtml((err as Error).message)));
       }
     });
     const port = Number(cb.port || 80);
@@ -216,12 +282,14 @@ export class Sso {
       server.listen(port, cb.hostname.replace(/^\[|\]$/g, ""), () => resolve());
     });
     this.server = server;
+    this.serverUrl = this.cfg.callbackUrl;
   }
 
   private maybeCloseServer() {
     if (this.pending.size === 0 && this.server) {
       this.server.close();
       this.server = undefined;
+      this.serverUrl = undefined;
     }
   }
 
