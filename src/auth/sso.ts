@@ -46,6 +46,9 @@ export class Sso {
   private jwks?: ReturnType<typeof createRemoteJWKSet>;
   private pending = new Map<string, PendingLogin>();
   private server?: Server;
+  /** The callback URL the open listener is bound to. */
+  private serverUrl?: string;
+  private loginTtlMs = LOGIN_TTL_MS;
   private refreshing = new Map<number, Promise<string>>();
 
   constructor(private cfg: Config, private store: CharacterStore) {}
@@ -153,12 +156,15 @@ export class Sso {
     promise.catch(() => {}); // callers may not await; avoid unhandled rejections
     const p: PendingLogin = { state, verifier, scopes, url: url.toString(), createdAt: Date.now(), promise, resolve, reject };
     this.pending.set(state, p);
-    setTimeout(() => {
+    const expire = () => {
+      // A code exchange in flight decides the outcome; check again shortly.
+      if (p.completing) return void setTimeout(expire, 1000).unref();
       if (this.pending.delete(state)) {
         reject(new Error("Login timed out"));
         this.maybeCloseServer();
       }
-    }, LOGIN_TTL_MS).unref();
+    };
+    setTimeout(expire, this.loginTtlMs).unref();
     return p;
   }
 
@@ -182,27 +188,42 @@ export class Sso {
    * Completes a pending login from the SSO redirect URL (or its query string).
    *
    * The URL's state must match a pending login, so neither a web page hitting the localhost listener nor a code
-   * slipped into character_login can complete a login it didn't start. With `keepOnFailure` (a URL the user pasted)
-   * a failed exchange leaves the login pending for another try; otherwise it ends the login and the waiting call.
+   * slipped into character_login can complete a login it didn't start. With `pasted` (a URL the user gave
+   * character_login) a failed exchange leaves the login pending for another try; from the listener it ends the login
+   * and the waiting call. A redirect with `error=` (the user declined on EVE's page) ends its login either way.
    */
-  async completeLogin(callbackUrl: string, opts: { keepOnFailure?: boolean } = {}): Promise<StoredCharacter> {
-    const raw = callbackUrl.trim();
+  async completeLogin(callbackUrl: string, opts: { pasted?: boolean } = {}): Promise<StoredCharacter> {
+    // Tolerate a URL pasted with surrounding quotes, backticks or angle brackets.
+    const raw = callbackUrl.trim().replace(/^["'`<]+|["'`>]+$/g, "");
     let code = "";
     let state = "";
+    let error = "";
     try {
       const parsed = new URL(/^https?:\/\//i.test(raw) ? raw : `http://localhost/?${raw.replace(/^[^?]*\?/, "")}`);
       code = parsed.searchParams.get("code") ?? "";
       state = parsed.searchParams.get("state") ?? "";
+      error = parsed.searchParams.get("error") ?? "";
     } catch {
       // not a URL; reported below
     }
+    const expired = "Unknown or expired login request. Start the login again from your AI assistant.";
+    const declined = error && state ? this.pending.get(state) : undefined;
+    if (declined && !declined.completing) {
+      this.pending.delete(state);
+      const err = new UserError(`The EVE login was declined in the browser (${error}). Start it again to authorize a character.`);
+      declined.reject(err);
+      this.maybeCloseServer();
+      throw err;
+    }
     if (!code || !state) {
       throw new UserError(
-        "Paste the full redirect URL from the browser's address bar (it contains both code= and state=), not just the code.",
+        opts.pasted
+          ? "Paste the full redirect URL from the browser's address bar (it contains both code= and state=), not just the code."
+          : expired,
       );
     }
     const p = this.pending.get(state);
-    if (!p) throw new UserError("Unknown or expired login request. Start the login again from your AI assistant.");
+    if (!p) throw new UserError(expired);
     if (p.completing) throw new UserError("This login is already being completed. Call characters_list to check.");
     p.completing = true;
     try {
@@ -213,7 +234,7 @@ export class Sso {
       p.resolve(character);
       return character;
     } catch (err) {
-      if (!opts.keepOnFailure) {
+      if (!opts.pasted) {
         this.pending.delete(p.state);
         p.reject(err as Error);
       }
@@ -225,7 +246,13 @@ export class Sso {
   }
 
   private async ensureServer() {
-    if (this.server) return;
+    if (this.server) {
+      if (this.serverUrl === this.cfg.callbackUrl) return;
+      throw new UserError(
+        `The callback URL changed to ${this.cfg.callbackUrl} while a login is still waiting on ${this.serverUrl}. ` +
+          "Finish that login, wait for it to expire (10 minutes), or restart the MCP server.",
+      );
+    }
     const cb = new URL(this.cfg.callbackUrl);
     if (!["localhost", "127.0.0.1", "[::1]"].includes(cb.hostname)) {
       throw new UserError(`EVE_CALLBACK_URL must point at localhost for the built-in listener (got ${cb.hostname}).`);
@@ -255,12 +282,14 @@ export class Sso {
       server.listen(port, cb.hostname.replace(/^\[|\]$/g, ""), () => resolve());
     });
     this.server = server;
+    this.serverUrl = this.cfg.callbackUrl;
   }
 
   private maybeCloseServer() {
     if (this.pending.size === 0 && this.server) {
       this.server.close();
       this.server = undefined;
+      this.serverUrl = undefined;
     }
   }
 

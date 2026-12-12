@@ -196,7 +196,7 @@ Instead of the `EVE_CLIENT_ID`, `EVE_CLIENT_SECRET` and `EVE_CALLBACK_URL` varia
 { "clientId": "your_client_id", "clientSecret": "optional", "callbackUrl": "http://localhost:8642/callback" }
 ```
 
-Environment variables win over the file. The server re-reads the file when it checks for a login, so adding or editing it doesn't need a restart. A file that isn't valid JSON, or has a value that isn't text, is ignored and the reason is logged.
+Environment variables win over the file. The server re-reads the file when it checks for a login, so adding, editing or deleting it, or removing a value from it, doesn't need a restart. A file that isn't valid JSON, or has a value that isn't text, is ignored (the last good values stay) and the reason is logged. Changing `callbackUrl` while a login is waiting is refused until that login finishes or expires.
 
 ## Data and security
 

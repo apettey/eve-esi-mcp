@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Sso } from "../auth/sso.js";
 import { reloadSsoConfig } from "../config.js";
@@ -327,4 +327,104 @@ test("character_login callback_url: a code without the login's state is refused 
   assert.deepEqual(exchanged, [], "no code was sent to CCP");
   assert.equal((sso as any).pending.size, 1);
   (sso as any).server?.close(); // the login is still pending, so the listener is still open
+});
+
+test("sso.json: values removed from the file, or the whole file, stop applying without a restart", () =>
+  withSsoEnv({}, () => {
+    const ctx = testCtx();
+    const defaultCallback = ctx.cfg.callbackUrl;
+    const sso = new Sso(ctx.cfg, ctx.store);
+    const file = join(ctx.cfg.home, "sso.json");
+    writeFileSync(file, JSON.stringify({ clientId: "file-id", clientSecret: "old-secret", callbackUrl: "http://localhost:9001/cb" }));
+    assert.equal(sso.configured, true);
+    assert.equal(ctx.cfg.clientSecret, "old-secret");
+
+    writeFileSync(file, JSON.stringify({ clientId: "file-id" }));
+    assert.equal(sso.configured, true);
+    assert.equal(ctx.cfg.clientSecret, undefined, "removed secret no longer used");
+    assert.equal(ctx.cfg.callbackUrl, defaultCallback, "removed callbackUrl falls back to the default");
+
+    unlinkSync(file);
+    assert.equal(sso.configured, false, "deleted file no longer configures login");
+    assert.equal(ctx.cfg.clientId, undefined);
+  }));
+
+test("sso.json: a byte-order mark (PowerShell 5.1 Set-Content -Encoding utf8) is accepted", () =>
+  withSsoEnv({}, () => {
+    const ctx = testCtx();
+    const sso = new Sso(ctx.cfg, ctx.store);
+    writeFileSync(join(ctx.cfg.home, "sso.json"), "\uFEFF" + JSON.stringify({ clientId: "bom-id" }));
+    assert.equal(sso.configured, true);
+    assert.equal(ctx.cfg.clientId, "bom-id");
+  }));
+
+test("the localhost callback ends the login when the user declines on EVE's page", async () => {
+  const { ctx, sso, exchanged, listenerUrl } = fakeSso(["good-code"]);
+  const pending = await callTool(ctx, "character_login", { wait_seconds: 0 });
+  const state = encodeURIComponent(new URL(pending.json.login_url).searchParams.get("state")!);
+  const p = [...(sso as any).pending.values()][0];
+
+  const res = await fetch(listenerUrl(`error=access_denied&state=${state}`));
+  assert.equal(res.status, 400);
+  assert.match(await res.text(), /declined/i);
+  await assert.rejects(p.promise, /declined/i);
+  assert.equal((sso as any).pending.size, 0);
+  assert.deepEqual(exchanged, []);
+});
+
+test("the localhost callback's error page doesn't ask to paste a URL", async () => {
+  const { ctx, sso, listenerUrl } = fakeSso(["good-code"]);
+  await callTool(ctx, "character_login", { wait_seconds: 0 });
+  const res = await fetch(listenerUrl("code=x"));
+  assert.equal(res.status, 400);
+  assert.doesNotMatch(await res.text(), /paste/i);
+  (sso as any).server?.close();
+});
+
+test("character_login callback_url: an empty value is an error, not a new login", async () => {
+  const { ctx, sso } = fakeSso(["good-code"]);
+  const r = await callTool(ctx, "character_login", { callback_url: "" });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /full redirect URL/);
+  assert.equal((sso as any).pending.size, 0, "no login started");
+});
+
+test("character_login callback_url: a URL pasted in quotes or angle brackets still works", async () => {
+  const { ctx, sso } = fakeSso(["good-code"]);
+  for (const wrap of [(u: string) => `"${u}"`, (u: string) => `<${u}>`]) {
+    const pending = await callTool(ctx, "character_login", { wait_seconds: 0 });
+    const state = encodeURIComponent(new URL(pending.json.login_url).searchParams.get("state")!);
+    const done = await callTool(ctx, "character_login", {
+      callback_url: wrap(`http://localhost:8642/callback?code=good-code&state=${state}`),
+    });
+    assert.equal(done.isError, false, done.text);
+    assert.equal(done.json.status, "authorized");
+  }
+  assert.equal((sso as any).pending.size, 0);
+});
+
+test("a login that times out during the code exchange still completes", async () => {
+  const { ctx, sso } = fakeSso(["good-code"]);
+  (sso as any).loginTtlMs = 20;
+  const realExchange = (sso as any).tokenRequest;
+  (sso as any).tokenRequest = async (params: Record<string, string>) => {
+    await new Promise((r) => setTimeout(r, 80));
+    return realExchange(params);
+  };
+  const pending = await callTool(ctx, "character_login", { wait_seconds: 0 });
+  const state = encodeURIComponent(new URL(pending.json.login_url).searchParams.get("state")!);
+  const p = [...(sso as any).pending.values()][0];
+  const done = await callTool(ctx, "character_login", { callback_url: `http://localhost:8642/callback?code=good-code&state=${state}` });
+  assert.equal(done.isError, false, done.text);
+  assert.equal((await p.promise).name, "Alice Alt", "the waiting call sees the character, not 'Login timed out'");
+});
+
+test("character_login refuses to start a login on a new callbackUrl while one is pending on the old one", async () => {
+  const { ctx, sso } = fakeSso(["good-code"]);
+  await callTool(ctx, "character_login", { wait_seconds: 0 });
+  ctx.cfg.callbackUrl = "http://127.0.0.1:0/other";
+  const r = await callTool(ctx, "character_login", { wait_seconds: 0 });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /callback URL changed/i);
+  (sso as any).server?.close();
 });
